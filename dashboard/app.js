@@ -1,7 +1,11 @@
 const nodesRow = document.getElementById('nodesRow');
 const eventFeedEl = document.getElementById('eventFeed');
 
-const API = 'http://localhost:4000';
+const apiParam = new URLSearchParams(window.location.search).get('api');
+if (apiParam) {
+  localStorage.setItem('miniraft-dashboard-api', apiParam);
+}
+const API = (apiParam || localStorage.getItem('miniraft-dashboard-api') || 'http://localhost:4000').replace(/\/$/, '');
 let lastEventCount = 0;
 
 function formatTime(iso) {
@@ -208,20 +212,24 @@ async function isolate(nodeId) {
 }
 
 async function splitBrain() {
-  const requests = [
-    { nodeId: 'replica1', blockedPeers: ['replica3', 'replica4'] },
-    { nodeId: 'replica2', blockedPeers: ['replica3', 'replica4'] },
-    { nodeId: 'replica3', blockedPeers: ['replica1', 'replica2'] },
-    { nodeId: 'replica4', blockedPeers: ['replica1', 'replica2'] }
-  ];
-  for (const item of requests) {
-    await fetch(`${API}/admin/partition`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ nodeId: item.nodeId, isolated: false, blockedPeers: item.blockedPeers })
-    });
+  let leaderNodeId = 'replica1';
+  try {
+    const statusRes = await fetch(`${API}/cluster-status`);
+    const statusData = await statusRes.json();
+    if (statusData?.leader?.nodeId) {
+      leaderNodeId = statusData.leader.nodeId;
+    }
+  } catch (_err) {
+    // Use default fallback.
   }
-  showToast('Network partitioned: Split Brain initiated (2 vs 2).', 'danger');
+
+  await fetch(`${API}/admin/partition`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ nodeId: leaderNodeId, isolated: true, blockedPeers: [] })
+  });
+
+  showToast(`Leader isolation simulated on ${leaderNodeId}. Majority should elect a replacement.`, 'danger');
   fetchStatus();
 }
 

@@ -20,15 +20,6 @@ if [[ -z "$leader_node" ]]; then
   exit 1
 fi
 
-leader_num="$(echo "$leader_node" | sed 's/replica//')"
-if ! [[ "$leader_num" =~ ^[0-9]+$ ]]; then
-  echo "Invalid leader node id: $leader_node"
-  exit 1
-fi
-
-leader_port="$((5000 + leader_num))"
-leader_url="http://localhost:${leader_port}"
-
 before_count="$(get_committed_count)"
 if [[ -z "$before_count" ]]; then
   echo "Failed to read committed count"
@@ -38,7 +29,7 @@ fi
 ok=0
 fail=0
 
-echo "Leader URL: $leader_url"
+echo "Leader node: $leader_node"
 echo "Committed count before: $before_count"
 echo "Sending $STROKES synthetic draw command(s)..."
 
@@ -50,7 +41,7 @@ for ((i=1; i<=STROKES; i++)); do
 
   payload="{\"command\":{\"action\":\"draw\",\"stroke\":{\"from\":{\"x\":$x1,\"y\":$y1},\"to\":{\"x\":$x2,\"y\":$y2},\"color\":\"#1e8f5e\",\"width\":3}}}"
 
-  code="$(curl -s -o /tmp/miniraft_stroke_resp.json -w "%{http_code}" -X POST "$leader_url/client-entry" -H 'Content-Type: application/json' -d "$payload" || true)"
+  code="$(curl -s -o /tmp/miniraft_stroke_resp.json -w "%{http_code}" -X POST "$GATEWAY_URL/submit-command" -H 'Content-Type: application/json' -d "$payload" || true)"
 
   if [[ "$code" == "200" ]]; then
     ok=$((ok + 1))

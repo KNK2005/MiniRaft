@@ -3,9 +3,10 @@ services:
     build: ./replica1
     container_name: replica1
     environment:
-      NODE_ID: replica1
+      REPLICA_ID: replica1
       PORT: 5001
-      PEERS: ${PEERS:-http://replica2:5002,http://replica3:5003,http://replica4:5004}
+      REPLICA_URL: ${REPLICA1_URL:-http://replica1:5001}
+      PEER_URLS: ${REPLICA1_PEER_URLS:-replica2=http://replica2:5002,replica3=http://replica3:5003}
       GATEWAY_URL: ${GATEWAY_URL:-http://gateway:4000}
       HEARTBEAT_INTERVAL_MS: 150
       ELECTION_TIMEOUT_MIN_MS: 500
@@ -27,9 +28,10 @@ services:
     build: ./replica2
     container_name: replica2
     environment:
-      NODE_ID: replica2
+      REPLICA_ID: replica2
       PORT: 5002
-      PEERS: ${PEERS:-http://replica1:5001,http://replica3:5003,http://replica4:5004}
+      REPLICA_URL: ${REPLICA2_URL:-http://replica2:5002}
+      PEER_URLS: ${REPLICA2_PEER_URLS:-replica1=http://replica1:5001,replica3=http://replica3:5003}
       GATEWAY_URL: ${GATEWAY_URL:-http://gateway:4000}
       HEARTBEAT_INTERVAL_MS: 150
       ELECTION_TIMEOUT_MIN_MS: 500
@@ -51,9 +53,10 @@ services:
     build: ./replica3
     container_name: replica3
     environment:
-      NODE_ID: replica3
+      REPLICA_ID: replica3
       PORT: 5003
-      PEERS: ${PEERS:-http://replica1:5001,http://replica2:5002,http://replica4:5004}
+      REPLICA_URL: ${REPLICA3_URL:-http://replica3:5003}
+      PEER_URLS: ${REPLICA3_PEER_URLS:-replica1=http://replica1:5001,replica2=http://replica2:5002}
       GATEWAY_URL: ${GATEWAY_URL:-http://gateway:4000}
       HEARTBEAT_INTERVAL_MS: 150
       ELECTION_TIMEOUT_MIN_MS: 500
@@ -71,30 +74,6 @@ services:
     networks:
       - miniraft-net
 
-  replica4:
-    build: ./replica4
-    container_name: replica4
-    environment:
-      NODE_ID: replica4
-      PORT: 5004
-      PEERS: ${PEERS:-http://replica1:5001,http://replica2:5002,http://replica3:5003}
-      GATEWAY_URL: ${GATEWAY_URL:-http://gateway:4000}
-      HEARTBEAT_INTERVAL_MS: 150
-      ELECTION_TIMEOUT_MIN_MS: 500
-      ELECTION_TIMEOUT_MAX_MS: 800
-    ports:
-      - '5004:5004'
-    volumes:
-      - ./replica4:/app
-      - /app/node_modules
-    healthcheck:
-      test: ['CMD', 'wget', '-qO-', 'http://localhost:5004/status']
-      interval: 4s
-      timeout: 2s
-      retries: 8
-    networks:
-      - miniraft-net
-
   gateway:
     build: ./gateway
     container_name: gateway
@@ -105,11 +84,10 @@ services:
         condition: service_healthy
       replica3:
         condition: service_healthy
-      replica4:
-        condition: service_healthy
     environment:
       PORT: 4000
-      REPLICA_URLS: ${REPLICA_URLS:-http://replica1:5001,http://replica2:5002,http://replica3:5003,http://replica4:5004}
+      GATEWAY_URL: ${GATEWAY_URL:-http://gateway:4000}
+      REPLICA_URLS: ${REPLICA_URLS:-replica1=http://replica1:5001,replica2=http://replica2:5002,replica3=http://replica3:5003}
     ports:
       - '4000:4000'
     volumes:

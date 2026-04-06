@@ -1,21 +1,88 @@
 const express = require('express');
 const axios = require('axios');
+
 axios.defaults.headers.common['ngrok-skip-browser-warning'] = 'true';
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
 
-const NODE_ID = process.env.NODE_ID || 'replica1';
+function normalizeHttpUrl(value) {
+  if (!value) {
+    return null;
+  }
+  const cleaned = String(value).trim();
+  if (!cleaned) {
+    return null;
+  }
+  if (/^https?:\/\//i.test(cleaned)) {
+    return cleaned.replace(/\/$/, '');
+  }
+  return `http://${cleaned.replace(/\/$/, '')}`;
+}
+
+function parsePeerEndpoints(raw) {
+  const seen = new Set();
+  return String(raw || '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .map((item) => {
+      const eqIndex = item.indexOf('=');
+      if (eqIndex > 0) {
+        const nodeId = item.slice(0, eqIndex).trim();
+        const url = normalizeHttpUrl(item.slice(eqIndex + 1));
+        if (nodeId && url) {
+          return { nodeId, url };
+        }
+      }
+
+      const atIndex = item.indexOf('@');
+      if (atIndex > 0) {
+        const nodeId = item.slice(0, atIndex).trim();
+        const url = normalizeHttpUrl(item.slice(atIndex + 1));
+        if (nodeId && url) {
+          return { nodeId, url };
+        }
+      }
+
+      const url = normalizeHttpUrl(item);
+      if (!url) {
+        return null;
+      }
+      return { nodeId: null, url };
+    })
+    .filter((entry) => {
+      if (!entry || seen.has(entry.url)) {
+        return false;
+      }
+      seen.add(entry.url);
+      return true;
+    });
+}
+
+const NODE_ID = process.env.REPLICA_ID || process.env.NODE_ID || 'replica1';
 const PORT = Number(process.env.PORT || 5001);
-const PEERS = (process.env.PEERS || '')
-  .split(',')
-  .map((x) => x.trim())
-  .filter(Boolean);
-const GATEWAY_URL = process.env.GATEWAY_URL || 'http://gateway:4000';
+const SELF_URL = normalizeHttpUrl(process.env.REPLICA_URL || process.env.SELF_URL || '');
+const GATEWAY_URL = normalizeHttpUrl(process.env.GATEWAY_URL || 'http://localhost:4000');
 
 const HEARTBEAT_INTERVAL_MS = Number(process.env.HEARTBEAT_INTERVAL_MS || 150);
 const ELECTION_TIMEOUT_MIN_MS = Number(process.env.ELECTION_TIMEOUT_MIN_MS || 500);
 const ELECTION_TIMEOUT_MAX_MS = Number(process.env.ELECTION_TIMEOUT_MAX_MS || 800);
+
+const RPC_TIMEOUT_MS = Number(process.env.RPC_TIMEOUT_MS || 600);
+const RPC_RETRIES = Number(process.env.RPC_RETRIES || 2);
+
+const parsedPeers = parsePeerEndpoints(process.env.PEER_URLS || process.env.PEERS || '');
+const PEERS = parsedPeers.filter((peer) => {
+  if (peer.nodeId && peer.nodeId === NODE_ID) {
+    return false;
+  }
+  if (SELF_URL && peer.url === SELF_URL) {
+    return false;
+  }
+  return true;
+});
+const CLUSTER_SIZE = Number(process.env.CLUSTER_SIZE || PEERS.length + 1);
 
 let role = 'follower';
 let currentTerm = 0;
@@ -34,15 +101,24 @@ const partitionState = {
 };
 
 function majority() {
-  return Math.floor((PEERS.length + 1) / 2) + 1;
+  return Math.floor(CLUSTER_SIZE / 2) + 1;
 }
 
-function now() {
-  return new Date().toISOString();
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function logEvent(message) {
-  console.log(`[${now()}] [${NODE_ID}] [term=${currentTerm}] [${role}] ${message}`);
+function logEvent(eventType, detail, extra = {}) {
+  const payload = {
+    ts: new Date().toISOString(),
+    nodeId: NODE_ID,
+    role,
+    term: currentTerm,
+    eventType,
+    detail,
+    ...extra
+  };
+  console.log(JSON.stringify(payload));
 }
 
 function getElectionTimeout() {
@@ -61,27 +137,37 @@ function resetElectionTimer() {
   if (electionTimer) {
     clearTimeout(electionTimer);
   }
+
   electionTimer = setTimeout(() => {
     if (role !== 'leader') {
       startElection().catch((err) => {
-        logEvent(`election failed: ${err.message}`);
+        logEvent('ELECTION_ERROR', err.message || 'election failed');
       });
     }
   }, getElectionTimeout());
 }
 
 function becomeFollower(term, nextLeaderId = null) {
-  const termChanged = term > currentTerm;
-  if (termChanged) {
+  const previousTerm = currentTerm;
+  const previousRole = role;
+
+  if (term > currentTerm) {
     currentTerm = term;
     votedFor = null;
   }
+
   role = 'follower';
-  if (nextLeaderId) {
-    leaderId = nextLeaderId;
-  }
+  leaderId = nextLeaderId || leaderId;
   clearHeartbeatLoop();
   resetElectionTimer();
+
+  if (previousRole !== 'follower' || previousTerm !== currentTerm) {
+    logEvent('STATE_CHANGE', 'transitioned to follower', {
+      previousRole,
+      previousTerm,
+      leaderId
+    });
+  }
 }
 
 function lastLogTerm() {
@@ -94,15 +180,24 @@ function lastLogTerm() {
 function candidateLogIsUpToDate(candidateLastIndex, candidateLastTerm) {
   const myLastIndex = logEntries.length - 1;
   const myLastTerm = lastLogTerm();
+
   if (candidateLastTerm !== myLastTerm) {
     return candidateLastTerm > myLastTerm;
   }
+
   return candidateLastIndex >= myLastIndex;
 }
 
-function peerNameFromUrl(peerUrl) {
-  const cleaned = peerUrl.replace(/^https?:\/\//, '');
-  return cleaned.split(':')[0];
+function peerNodeId(peer) {
+  if (peer.nodeId) {
+    return peer.nodeId;
+  }
+  const cleaned = peer.url.replace(/^https?:\/\//, '');
+  return cleaned.split('/')[0].split(':')[0];
+}
+
+function peerLabel(peer) {
+  return peerNodeId(peer) || peer.url;
 }
 
 function inferSenderNodeId(reqBody, headers) {
@@ -116,21 +211,20 @@ function inferSenderNodeId(reqBody, headers) {
 }
 
 function isSenderBlocked(senderId) {
-  return Boolean(senderId) && partitionState.blockedPeers.has(senderId);
+  return Boolean(senderId) && partitionState.blockedPeers.has(String(senderId));
 }
 
-function isOutboundBlocked(peerUrl) {
+function isOutboundBlocked(peer) {
   if (partitionState.isolated) {
     return true;
   }
-  const peerNodeId = peerNameFromUrl(peerUrl);
-  return partitionState.blockedPeers.has(peerNodeId);
+  return partitionState.blockedPeers.has(peerNodeId(peer));
 }
 
 function setPartition(isolated, blockedPeers) {
   partitionState.isolated = Boolean(isolated);
   partitionState.blockedPeers = new Set(
-    Array.isArray(blockedPeers) ? blockedPeers.filter(Boolean) : []
+    Array.isArray(blockedPeers) ? blockedPeers.map((x) => String(x).trim()).filter(Boolean) : []
   );
 }
 
@@ -148,15 +242,71 @@ function rpcRejectedByPartition(req, res) {
   return null;
 }
 
-async function sendRequestVote(peerUrl, payload) {
-  if (isOutboundBlocked(peerUrl)) {
+function shouldRetryAxiosError(err) {
+  if (!err) {
+    return false;
+  }
+  if (!err.response) {
+    return true;
+  }
+  return err.response.status >= 500;
+}
+
+async function rpcPost(url, payload, timeout = RPC_TIMEOUT_MS, retries = RPC_RETRIES, headers = {}) {
+  let lastErr = null;
+
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      return await axios.post(url, payload, {
+        timeout,
+        headers: {
+          'x-node-id': NODE_ID,
+          ...headers
+        }
+      });
+    } catch (err) {
+      lastErr = err;
+      if (attempt === retries || !shouldRetryAxiosError(err)) {
+        throw err;
+      }
+      await sleep(70 * (attempt + 1));
+    }
+  }
+
+  throw lastErr || new Error('rpc-post-failed');
+}
+
+async function rpcGet(url, timeout = RPC_TIMEOUT_MS, retries = RPC_RETRIES, headers = {}) {
+  let lastErr = null;
+
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      return await axios.get(url, {
+        timeout,
+        headers: {
+          'x-node-id': NODE_ID,
+          ...headers
+        }
+      });
+    } catch (err) {
+      lastErr = err;
+      if (attempt === retries || !shouldRetryAxiosError(err)) {
+        throw err;
+      }
+      await sleep(70 * (attempt + 1));
+    }
+  }
+
+  throw lastErr || new Error('rpc-get-failed');
+}
+
+async function sendRequestVote(peer, payload) {
+  if (isOutboundBlocked(peer)) {
     return { voteGranted: false, unreachable: true, term: currentTerm };
   }
+
   try {
-    const res = await axios.post(`${peerUrl}/request-vote`, payload, {
-      timeout: 300,
-      headers: { 'x-node-id': NODE_ID }
-    });
+    const res = await rpcPost(`${peer.url}/request-vote`, payload, 450, 1);
     return res.data;
   } catch (_err) {
     return { voteGranted: false, unreachable: true, term: currentTerm };
@@ -166,16 +316,21 @@ async function sendRequestVote(peerUrl, payload) {
 async function becomeLeader() {
   role = 'leader';
   leaderId = NODE_ID;
+
   if (electionTimer) {
     clearTimeout(electionTimer);
     electionTimer = null;
   }
-  logEvent('became leader');
+
+  logEvent('LEADER_ELECTED', 'became leader', {
+    quorum: majority(),
+    peers: PEERS.length
+  });
 
   clearHeartbeatLoop();
   heartbeatTimer = setInterval(() => {
     sendHeartbeats().catch((err) => {
-      logEvent(`heartbeat loop error: ${err.message}`);
+      logEvent('HEARTBEAT_ERROR', err.message || 'heartbeat loop failed');
     });
   }, HEARTBEAT_INTERVAL_MS);
 
@@ -191,7 +346,12 @@ async function startElection() {
   const electionTerm = currentTerm;
   let votes = 1;
 
-  logEvent(`starting election for term ${electionTerm}`);
+  logEvent('ELECTION_STARTED', 'starting election', {
+    electionTerm,
+    lastLogIndex: logEntries.length - 1,
+    lastLogTerm: lastLogTerm()
+  });
+
   resetElectionTimer();
 
   const payload = {
@@ -201,14 +361,17 @@ async function startElection() {
     lastLogTerm: lastLogTerm()
   };
 
-  const results = await Promise.all(PEERS.map((peerUrl) => sendRequestVote(peerUrl, payload)));
+  const results = await Promise.all(PEERS.map((peer) => sendRequestVote(peer, payload)));
 
   for (const result of results) {
     if (result.term > currentTerm) {
-      logEvent(`discovered higher term ${result.term}, stepping down`);
+      logEvent('TERM_UPDATED', 'higher term discovered during election', {
+        discoveredTerm: result.term
+      });
       becomeFollower(result.term);
       return;
     }
+
     if (result.voteGranted && role === 'candidate' && currentTerm === electionTerm) {
       votes += 1;
     }
@@ -220,7 +383,11 @@ async function startElection() {
   }
 
   if (role === 'candidate') {
-    logEvent(`election term ${electionTerm} ended with ${votes} vote(s), retrying`);
+    logEvent('ELECTION_SPLIT', 'split vote or no quorum, retrying', {
+      electionTerm,
+      votes,
+      required: majority()
+    });
   }
 }
 
@@ -232,62 +399,70 @@ async function sendHeartbeats() {
   let acks = 1;
 
   await Promise.all(
-    PEERS.map(async (peerUrl) => {
-      if (isOutboundBlocked(peerUrl)) {
+    PEERS.map(async (peer) => {
+      if (isOutboundBlocked(peer)) {
         return;
       }
+
       try {
-        const res = await axios.post(
-          `${peerUrl}/heartbeat`,
+        const res = await rpcPost(
+          `${peer.url}/heartbeat`,
           {
             term: currentTerm,
             leaderId: NODE_ID,
             leaderCommit: commitIndex
           },
-          {
-            timeout: 300,
-            headers: { 'x-node-id': NODE_ID }
-          }
+          450,
+          1
         );
 
         if (res.data.term > currentTerm) {
-          logEvent(`heartbeat saw higher term ${res.data.term}, stepping down`);
+          logEvent('TERM_UPDATED', 'higher term observed during heartbeat', {
+            discoveredTerm: res.data.term,
+            from: peerLabel(peer)
+          });
           becomeFollower(res.data.term, res.data.leaderId || null);
           return;
         }
 
-        acks++;
+        acks += 1;
 
         const followerCommitIndex = Number(res.data.commitIndex ?? -1);
         if (Number.isFinite(followerCommitIndex) && followerCommitIndex < commitIndex) {
-          await pushSyncToFollower(peerUrl, followerCommitIndex + 1);
+          await pushSyncToFollower(peer, followerCommitIndex + 1);
         }
       } catch (_err) {
-        logEvent(`heartbeat failed to ${peerNameFromUrl(peerUrl)}`);
+        logEvent('HEARTBEAT_MISSED', 'heartbeat failed to peer', {
+          peer: peerLabel(peer)
+        });
       }
     })
   );
 
   if (role === 'leader' && acks < majority()) {
-    logEvent(`lost quorum during heartbeats (only ${acks} acks), stepping down`);
+    logEvent('QUORUM_LOST', 'lost quorum during heartbeat cycle', {
+      acks,
+      required: majority()
+    });
     becomeFollower(currentTerm, null);
   }
 }
 
-async function pushSyncToFollower(peerUrl, fromIndex) {
-  if (role !== 'leader' || isOutboundBlocked(peerUrl)) {
+async function pushSyncToFollower(peer, fromIndex) {
+  if (role !== 'leader' || isOutboundBlocked(peer)) {
     return;
   }
 
-  const boundedFrom = Math.max(0, fromIndex);
+  const boundedFrom = Math.max(0, Number(fromIndex));
   const entries = logEntries.slice(boundedFrom, commitIndex + 1);
+
   if (entries.length === 0) {
     return;
   }
 
   try {
-    await axios.post(
-      `${peerUrl}/sync-log`,
+    await rpcPost(
+      `${peer.url}/sync-log`,
       {
         apply: true,
         term: currentTerm,
@@ -296,30 +471,44 @@ async function pushSyncToFollower(peerUrl, fromIndex) {
         leaderCommit: commitIndex,
         entries
       },
-      {
-        timeout: 500,
-        headers: { 'x-node-id': NODE_ID }
-      }
+      800,
+      1
     );
-    logEvent(`synced ${entries.length} entries to ${peerNameFromUrl(peerUrl)} from index ${boundedFrom}`);
+
+    logEvent('LOG_SYNC_PUSH', 'synced entries to follower', {
+      peer: peerLabel(peer),
+      fromIndex: boundedFrom,
+      count: entries.length
+    });
   } catch (_err) {
-    logEvent(`sync push failed to ${peerNameFromUrl(peerUrl)}`);
+    logEvent('LOG_SYNC_ERROR', 'sync push failed', {
+      peer: peerLabel(peer),
+      fromIndex: boundedFrom
+    });
   }
 }
 
 async function notifyGatewayCommitted(entry) {
+  if (!GATEWAY_URL) {
+    return;
+  }
+
   try {
-    await axios.post(
+    await rpcPost(
       `${GATEWAY_URL}/committed-entry`,
       {
         entry,
         term: currentTerm,
         leaderId: NODE_ID
       },
-      { timeout: 400 }
+      700,
+      2,
+      { 'x-node-id': NODE_ID }
     );
   } catch (_err) {
-    logEvent(`failed to notify gateway for committed index ${entry.index}`);
+    logEvent('GATEWAY_NOTIFY_ERROR', 'failed to notify gateway of committed entry', {
+      index: entry.index
+    });
   }
 }
 
@@ -333,10 +522,24 @@ app.get('/status', (_req, res) => {
     logLength: logEntries.length,
     commitIndex,
     majority: majority(),
+    peers: PEERS,
     partition: {
       isolated: partitionState.isolated,
       blockedPeers: Array.from(partitionState.blockedPeers)
     }
+  });
+});
+
+app.get('/config', (_req, res) => {
+  res.json({
+    nodeId: NODE_ID,
+    selfUrl: SELF_URL,
+    gatewayUrl: GATEWAY_URL,
+    peers: PEERS,
+    clusterSize: CLUSTER_SIZE,
+    heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
+    electionTimeoutMinMs: ELECTION_TIMEOUT_MIN_MS,
+    electionTimeoutMaxMs: ELECTION_TIMEOUT_MAX_MS
   });
 });
 
@@ -351,7 +554,12 @@ app.get('/partition', (_req, res) => {
 app.post('/admin/partition', (req, res) => {
   const { isolated = false, blockedPeers = [] } = req.body || {};
   setPartition(isolated, blockedPeers);
-  logEvent(`partition updated: isolated=${partitionState.isolated}, blocked=${Array.from(partitionState.blockedPeers).join(',') || 'none'}`);
+
+  logEvent('PARTITION_UPDATED', 'partition state updated', {
+    isolated: partitionState.isolated,
+    blockedPeers: Array.from(partitionState.blockedPeers)
+  });
+
   res.json({
     success: true,
     nodeId: NODE_ID,
@@ -373,6 +581,10 @@ app.post('/request-vote', (req, res) => {
   }
 
   if (term > currentTerm) {
+    logEvent('TERM_UPDATED', 'observed higher term in vote request', {
+      discoveredTerm: term,
+      candidateId
+    });
     becomeFollower(term);
   }
 
@@ -383,7 +595,12 @@ app.post('/request-vote', (req, res) => {
     votedFor = candidateId;
     leaderId = null;
     resetElectionTimer();
-    logEvent(`voted for ${candidateId} in term ${term}`);
+
+    logEvent('VOTE_GRANTED', 'granted vote to candidate', {
+      candidateId,
+      voteTerm: term
+    });
+
     return res.json({ term: currentTerm, voteGranted: true });
   }
 
@@ -410,7 +627,7 @@ app.post('/heartbeat', (req, res) => {
   }
 
   if (leaderCommit > commitIndex) {
-    commitIndex = Math.min(leaderCommit, logEntries.length - 1);
+    commitIndex = Math.min(Number(leaderCommit), logEntries.length - 1);
   }
 
   return res.json({ success: true, term: currentTerm, commitIndex });
@@ -449,9 +666,17 @@ app.post('/append-entries', (req, res) => {
     }
 
     if (localPrev.term !== prevLogTerm) {
-      // Return the first index of the conflicting term to let leader backtrack correctly.
+      if (prevLogIndex <= commitIndex) {
+        return res.json({
+          success: false,
+          term: currentTerm,
+          error: 'committed-conflict',
+          needSyncFrom: commitIndex + 1
+        });
+      }
+
       let conflictFrom = prevLogIndex;
-      while (conflictFrom > 0 && logEntries[conflictFrom - 1]?.term === localPrev.term) {
+      while (conflictFrom > commitIndex + 1 && logEntries[conflictFrom - 1]?.term === localPrev.term) {
         conflictFrom -= 1;
       }
       return res.json({ success: false, term: currentTerm, needSyncFrom: conflictFrom });
@@ -459,25 +684,43 @@ app.post('/append-entries', (req, res) => {
   }
 
   if (entry) {
-    if (entry.index > logEntries.length) {
+    const incomingIndex = Number(entry.index);
+    if (!Number.isInteger(incomingIndex) || incomingIndex < 0) {
+      return res.status(400).json({ success: false, error: 'invalid-entry-index', term: currentTerm });
+    }
+
+    if (incomingIndex > logEntries.length) {
       return res.json({ success: false, term: currentTerm, needSyncFrom: logEntries.length });
     }
 
-    const existing = logEntries[entry.index];
+    const existing = logEntries[incomingIndex];
     if (existing && existing.term !== entry.term) {
-      logEntries = logEntries.slice(0, entry.index);
+      if (incomingIndex <= commitIndex) {
+        return res.json({
+          success: false,
+          term: currentTerm,
+          error: 'committed-conflict',
+          needSyncFrom: commitIndex + 1
+        });
+      }
+      logEntries = logEntries.slice(0, incomingIndex);
     }
 
-    if (!logEntries[entry.index]) {
+    if (!logEntries[incomingIndex]) {
       logEntries.push(entry);
     }
   }
 
   if (leaderCommit > commitIndex) {
-    commitIndex = Math.min(leaderCommit, logEntries.length - 1);
+    commitIndex = Math.min(Number(leaderCommit), logEntries.length - 1);
   }
 
-  return res.json({ success: true, term: currentTerm, matchIndex: entry ? entry.index : logEntries.length - 1, commitIndex });
+  return res.json({
+    success: true,
+    term: currentTerm,
+    matchIndex: entry ? entry.index : logEntries.length - 1,
+    commitIndex
+  });
 });
 
 app.post('/sync-log', (req, res) => {
@@ -508,13 +751,43 @@ app.post('/sync-log', (req, res) => {
       resetElectionTimer();
     }
 
-    const boundedFrom = Math.max(0, Number(fromIndex));
-    logEntries = logEntries.slice(0, boundedFrom).concat(entries);
-    if (leaderCommit > commitIndex) {
-      commitIndex = Math.min(leaderCommit, logEntries.length - 1);
+    if (!Array.isArray(entries)) {
+      return res.status(400).json({ success: false, error: 'invalid-entries', term: currentTerm });
     }
 
-    logEvent(`applied sync with ${entries.length} entries from index ${boundedFrom}`);
+    const boundedFrom = Math.max(0, Number(fromIndex) || 0);
+    if (boundedFrom <= commitIndex) {
+      const overlapEnd = Math.min(commitIndex, boundedFrom + entries.length - 1);
+      for (let i = boundedFrom; i <= overlapEnd; i += 1) {
+        const local = logEntries[i];
+        const incoming = entries[i - boundedFrom];
+        if (!local || !incoming || local.term !== incoming.term) {
+          return res.json({
+            success: false,
+            term: currentTerm,
+            error: 'committed-conflict',
+            needSyncFrom: commitIndex + 1
+          });
+        }
+      }
+    }
+
+    const truncateAt = Math.max(commitIndex + 1, boundedFrom);
+    const incomingSuffixOffset = Math.max(0, truncateAt - boundedFrom);
+    const preservedPrefix = logEntries.slice(0, truncateAt);
+    const incomingSuffix = entries.slice(incomingSuffixOffset);
+
+    logEntries = preservedPrefix.concat(incomingSuffix);
+    if (leaderCommit > commitIndex) {
+      commitIndex = Math.min(Number(leaderCommit), logEntries.length - 1);
+    }
+
+    logEvent('LOG_SYNC_APPLIED', 'applied sync payload', {
+      fromIndex: boundedFrom,
+      appliedCount: incomingSuffix.length,
+      commitIndex
+    });
+
     return res.json({ success: true, term: currentTerm, logLength: logEntries.length, commitIndex });
   }
 
@@ -522,9 +795,14 @@ app.post('/sync-log', (req, res) => {
     return res.status(409).json({ success: false, error: 'not-leader', term: currentTerm, leaderId });
   }
 
-  const boundedFrom = Math.max(0, Number(fromIndex));
+  const boundedFrom = Math.max(0, Number(fromIndex) || 0);
   const committedEntries = logEntries.slice(boundedFrom, commitIndex + 1);
-  logEvent(`serving sync request from ${requesterId || 'unknown'} starting at ${boundedFrom}`);
+
+  logEvent('LOG_SYNC_SERVED', 'served sync request', {
+    requesterId: requesterId || 'unknown',
+    fromIndex: boundedFrom,
+    count: committedEntries.length
+  });
 
   return res.json({
     success: true,
@@ -565,13 +843,14 @@ app.post('/client-entry', async (req, res) => {
   let acks = 1;
 
   await Promise.all(
-    PEERS.map(async (peerUrl) => {
-      if (isOutboundBlocked(peerUrl)) {
+    PEERS.map(async (peer) => {
+      if (isOutboundBlocked(peer)) {
         return;
       }
+
       try {
-        const result = await axios.post(
-          `${peerUrl}/append-entries`,
+        const result = await rpcPost(
+          `${peer.url}/append-entries`,
           {
             term: leaderTermAtStart,
             leaderId: NODE_ID,
@@ -580,13 +859,15 @@ app.post('/client-entry', async (req, res) => {
             entry,
             leaderCommit: commitIndex
           },
-          {
-            timeout: 500,
-            headers: { 'x-node-id': NODE_ID }
-          }
+          800,
+          1
         );
 
         if (result.data.term > currentTerm) {
+          logEvent('TERM_UPDATED', 'higher term observed during append', {
+            discoveredTerm: result.data.term,
+            from: peerLabel(peer)
+          });
           becomeFollower(result.data.term, result.data.leaderId || null);
           return;
         }
@@ -597,10 +878,13 @@ app.post('/client-entry', async (req, res) => {
         }
 
         if (Number.isFinite(result.data.needSyncFrom)) {
-          await pushSyncToFollower(peerUrl, result.data.needSyncFrom);
+          await pushSyncToFollower(peer, result.data.needSyncFrom);
         }
       } catch (_err) {
-        logEvent(`append failed to ${peerNameFromUrl(peerUrl)}`);
+        logEvent('APPEND_ERROR', 'append failed to follower', {
+          peer: peerLabel(peer),
+          entryIndex: entry.index
+        });
       }
     })
   );
@@ -611,7 +895,12 @@ app.post('/client-entry', async (req, res) => {
 
   if (acks >= majority()) {
     commitIndex = entry.index;
-    logEvent(`committed entry index ${entry.index} with ${acks} ack(s)`);
+
+    logEvent('ENTRY_COMMITTED', 'committed log entry', {
+      index: entry.index,
+      acks,
+      required: majority()
+    });
 
     await notifyGatewayCommitted(entry);
     await sendHeartbeats();
@@ -619,8 +908,12 @@ app.post('/client-entry', async (req, res) => {
     return res.json({ success: true, committed: true, index: entry.index, term: currentTerm });
   }
 
-  logEvent(`entry index ${entry.index} not committed, only ${acks} ack(s)`);
-  // Avoid advertising leadership after quorum loss; this prevents stale-leader routing.
+  logEvent('ENTRY_UNCOMMITTED', 'no quorum for entry', {
+    index: entry.index,
+    acks,
+    required: majority()
+  });
+
   becomeFollower(currentTerm, null);
   return res.status(503).json({
     success: false,
@@ -635,39 +928,36 @@ app.post('/client-entry', async (req, res) => {
 async function catchUpOnStartup() {
   try {
     const statuses = await Promise.all(
-      PEERS.map(async (peerUrl) => {
-        if (isOutboundBlocked(peerUrl)) {
-          return { peerUrl, ok: false };
+      PEERS.map(async (peer) => {
+        if (isOutboundBlocked(peer)) {
+          return { peer, ok: false };
         }
+
         try {
-          const res = await axios.get(`${peerUrl}/status`, {
-            timeout: 350,
-            headers: { 'x-node-id': NODE_ID }
-          });
-          return { peerUrl, ok: true, status: res.data };
+          const res = await rpcGet(`${peer.url}/status`, 500, 1);
+          return { peer, ok: true, status: res.data };
         } catch (_err) {
-          return { peerUrl, ok: false };
+          return { peer, ok: false };
         }
       })
     );
 
-    const leaderPeer = statuses.find((x) => x.ok && x.status.role === 'leader');
+    const leaderPeer = statuses.find((item) => item.ok && item.status.role === 'leader');
     if (!leaderPeer) {
+      logEvent('CATCHUP_SKIPPED', 'no leader available during startup catch-up');
       return;
     }
 
     const fromIndex = Math.max(0, commitIndex + 1);
-    const res = await axios.post(
-      `${leaderPeer.peerUrl}/sync-log`,
+    const res = await rpcPost(
+      `${leaderPeer.peer.url}/sync-log`,
       {
         requesterId: NODE_ID,
         term: currentTerm,
         fromIndex
       },
-      {
-        timeout: 700,
-        headers: { 'x-node-id': NODE_ID }
-      }
+      900,
+      2
     );
 
     const payload = res.data;
@@ -675,13 +965,26 @@ async function catchUpOnStartup() {
       return;
     }
 
-    logEntries = logEntries.slice(0, payload.fromIndex).concat(payload.entries);
-    commitIndex = Math.max(commitIndex, payload.leaderCommit ?? commitIndex);
+    const boundedFrom = Math.max(0, Number(payload.fromIndex) || 0);
+    const truncateAt = Math.max(commitIndex + 1, boundedFrom);
+    const incomingSuffixOffset = Math.max(0, truncateAt - boundedFrom);
+    const preservedPrefix = logEntries.slice(0, truncateAt);
+    const incomingSuffix = payload.entries.slice(incomingSuffixOffset);
+
+    logEntries = preservedPrefix.concat(incomingSuffix);
+    commitIndex = Math.min(
+      logEntries.length - 1,
+      Math.max(commitIndex, Number(payload.leaderCommit ?? commitIndex))
+    );
     leaderId = payload.leaderId || leaderId;
 
-    logEvent(`startup catch-up received ${payload.entries.length} entries from leader ${leaderId}`);
+    logEvent('CATCHUP_APPLIED', 'startup catch-up completed', {
+      fromIndex: boundedFrom,
+      received: payload.entries.length,
+      leaderId
+    });
   } catch (_err) {
-    logEvent('startup catch-up skipped');
+    logEvent('CATCHUP_SKIPPED', 'startup catch-up failed');
   }
 }
 
@@ -696,7 +999,14 @@ app.get('/log', (_req, res) => {
 });
 
 app.listen(PORT, async () => {
-  logEvent(`replica listening on port ${PORT}`);
+  logEvent('NODE_START', 'replica started', {
+    port: PORT,
+    selfUrl: SELF_URL,
+    peerCount: PEERS.length,
+    clusterSize: CLUSTER_SIZE,
+    gatewayUrl: GATEWAY_URL
+  });
+
   resetElectionTimer();
   await catchUpOnStartup();
 });

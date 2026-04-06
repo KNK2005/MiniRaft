@@ -2,7 +2,8 @@
 set -euo pipefail
 
 GATEWAY_URL="${GATEWAY_URL:-http://localhost:4000}"
-REPLICA_PORTS=(5001 5002 5003 5004)
+REPLICA_URLS_RAW="${REPLICA_URLS:-http://localhost:5001,http://localhost:5002,http://localhost:5003}"
+IFS=',' read -r -a REPLICA_URLS <<< "$REPLICA_URLS_RAW"
 INTERVAL="${1:-2}"
 last_commits=""
 stagnant_rounds=0
@@ -20,11 +21,11 @@ extract_commit_count() {
 }
 
 extract_status_line() {
-  local port="$1"
+  local url="$1"
   local raw
-  raw="$(curl -s "http://localhost:${port}/status" || true)"
+  raw="$(curl -s "$url/status" || true)"
   if [[ -z "$raw" ]]; then
-    echo "replica@${port}: DOWN"
+    echo "replica@${url}: DOWN"
     return
   fi
   local node role term commit
@@ -39,8 +40,13 @@ while true; do
   ts="$(date '+%Y-%m-%d %H:%M:%S')"
   leader="$(extract_leader)"
   commits="$(extract_commit_count)"
-  connected_last_min="$(docker logs gateway --since 60s 2>&1 | grep -c 'client connected' || true)"
-  disconnected_last_min="$(docker logs gateway --since 60s 2>&1 | grep -c 'client disconnected' || true)"
+  connected_last_min="n/a"
+  disconnected_last_min="n/a"
+
+  if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' | grep -qx 'gateway'; then
+    connected_last_min="$(docker logs gateway --since 60s 2>&1 | grep -c 'client connected' || true)"
+    disconnected_last_min="$(docker logs gateway --since 60s 2>&1 | grep -c 'client disconnected' || true)"
+  fi
 
   if [[ -n "$commits" && "$commits" == "$last_commits" ]]; then
     stagnant_rounds=$((stagnant_rounds + 1))
@@ -59,8 +65,8 @@ while true; do
     echo "ALERT: commit count is not increasing while clients reconnect; check websocket stability on client devices."
   fi
 
-  for port in "${REPLICA_PORTS[@]}"; do
-    extract_status_line "$port"
+  for url in "${REPLICA_URLS[@]}"; do
+    extract_status_line "$url"
   done
 
   sleep "$INTERVAL"

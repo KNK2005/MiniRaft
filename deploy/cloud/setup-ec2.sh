@@ -31,4 +31,4 @@ cd "$APP_DIR"
 
 docker compose up -d --build
 
-echo "Deployment finished. Open ports: 4000, 8080, 8090, 5001-5004 as needed."
+echo "Deployment finished. Open ports: 4000, 8080, 8090, 5001-5003 as needed."
