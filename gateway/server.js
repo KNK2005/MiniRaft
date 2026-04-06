@@ -10,7 +10,7 @@ app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 
 const PORT = Number(process.env.PORT || 4000);
-const GATEWAY_URL = process.env.GATEWAY_URL || `http://localhost:${PORT}`;
+const GATEWAY_URL = process.env.GATEWAY_URL || '';
 const AUTO_HEAL_PARTITIONS = process.env.AUTO_HEAL_PARTITIONS !== 'false';
 const RPC_TIMEOUT_MS = Number(process.env.RPC_TIMEOUT_MS || 700);
 const RPC_RETRIES = Number(process.env.RPC_RETRIES || 2);
@@ -438,7 +438,7 @@ app.get('/cluster-status', async (_req, res) => {
     logLength: committedLog.length,
     commitIndex: committedLog.length - 1,
     leaderId: leader.nodeId,
-    url: GATEWAY_URL,
+    url: GATEWAY_URL || `http://gateway:${PORT}`,
     wsClients: wss.clients.size
   };
   res.json(snapshot);

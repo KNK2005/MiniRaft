@@ -94,7 +94,7 @@ services:
       - ./gateway:/app
       - /app/node_modules
     healthcheck:
-      test: ['CMD', 'wget', '-qO-', 'http://localhost:4000/health']
+      test: ['CMD-SHELL', 'wget -qO- "http://localhost:${PORT}/health"']
       interval: 4s
       timeout: 2s
       retries: 8

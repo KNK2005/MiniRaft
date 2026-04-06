@@ -12,7 +12,7 @@ docker compose up --build
 ```
 
 Services:
-- Gateway: http://localhost:4000
+- Gateway: use GATEWAY_URL from your environment
 - Frontend: http://localhost:8080
 - Dashboard: http://localhost:8090
 - Replicas: 5001, 5002, 5003
@@ -24,7 +24,7 @@ Use the full guide in:
 
 That guide includes:
 - How to run replica1/replica2/replica3 on different systems
-- Example `.env` files in `env-examples/`
+- Root `.env` variables for gateway and replicas
 - ngrok commands for replicas
 - localtunnel command for gateway
 - Frontend and dashboard URL examples pointing to gateway public URL

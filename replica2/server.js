@@ -63,7 +63,7 @@ function parsePeerEndpoints(raw) {
 const NODE_ID = process.env.REPLICA_ID || process.env.NODE_ID || 'replica1';
 const PORT = Number(process.env.PORT || 5001);
 const SELF_URL = normalizeHttpUrl(process.env.REPLICA_URL || process.env.SELF_URL || '');
-const GATEWAY_URL = normalizeHttpUrl(process.env.GATEWAY_URL || 'http://localhost:4000');
+const GATEWAY_URL = normalizeHttpUrl(process.env.GATEWAY_URL || '');
 
 const HEARTBEAT_INTERVAL_MS = Number(process.env.HEARTBEAT_INTERVAL_MS || 150);
 const ELECTION_TIMEOUT_MIN_MS = Number(process.env.ELECTION_TIMEOUT_MIN_MS || 500);

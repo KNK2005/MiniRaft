@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-GATEWAY_URL="${GATEWAY_URL:-http://localhost:4000}"
+if [[ -z "${GATEWAY_URL:-}" && -f ".env" ]]; then
+  GATEWAY_URL="$(grep -E '^GATEWAY_URL=' .env | head -n1 | cut -d '=' -f2-)"
+fi
+GATEWAY_URL="${GATEWAY_URL:-}"
+if [[ -z "$GATEWAY_URL" ]]; then
+  echo "GATEWAY_URL is required (set env var or add GATEWAY_URL in .env)"
+  exit 1
+fi
 STROKES="${1:-8}"
 DELAY_MS="${2:-120}"
 

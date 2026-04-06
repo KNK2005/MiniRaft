@@ -32,7 +32,7 @@ On each replica system:
 cd replica1   # or replica2 / replica3
 npm install
 ```
-2. Set env from the matching example in `env-examples/`.
+2. Set env from the root `.env` file (copy/edit values per system).
 3. Start the replica:
 ```bash
 npm run start
@@ -53,7 +53,7 @@ Use each ngrok HTTPS URL in all `PEER_URLS` and `REPLICA_URL` values.
 cd gateway
 npm install
 ```
-2. Set env from `env-examples/gateway.env.example`.
+2. Set env from the root `.env` file (gateway values section).
 3. Start gateway:
 ```bash
 npm run start

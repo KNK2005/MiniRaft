@@ -5,7 +5,9 @@ const apiParam = new URLSearchParams(window.location.search).get('api');
 if (apiParam) {
   localStorage.setItem('miniraft-dashboard-api', apiParam);
 }
-const API = (apiParam || localStorage.getItem('miniraft-dashboard-api') || 'http://localhost:4000').replace(/\/$/, '');
+const apiFromStorage = localStorage.getItem('miniraft-dashboard-api');
+const defaultApi = `${window.location.protocol}//${window.location.hostname}:4000`;
+const API = (apiParam || apiFromStorage || defaultApi).replace(/\/$/, '');
 let lastEventCount = 0;
 
 function formatTime(iso) {
