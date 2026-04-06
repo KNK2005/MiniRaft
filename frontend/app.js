@@ -89,6 +89,14 @@ function wsUrl() {
     return fromQuery;
   }
 
+  try {
+    const apiUrl = new URL(API_BASE, window.location.href);
+    const protocol = apiUrl.protocol === 'https:' ? 'wss' : 'ws';
+    return `${protocol}://${apiUrl.host}/ws`;
+  } catch (_err) {
+    // Fall back to same-origin websocket URL.
+  }
+
   const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
   const host = window.location.host || 'localhost:8080';
   return `${protocol}://${host}/ws`;

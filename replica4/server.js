@@ -125,6 +125,7 @@ const GATEWAY_URL = normalizeHttpUrl(process.env.GATEWAY_URL || '');
 const HEARTBEAT_INTERVAL_MS = Number(process.env.HEARTBEAT_INTERVAL_MS || 150);
 const ELECTION_TIMEOUT_MIN_MS = Number(process.env.ELECTION_TIMEOUT_MIN_MS || 500);
 const ELECTION_TIMEOUT_MAX_MS = Number(process.env.ELECTION_TIMEOUT_MAX_MS || 800);
+const QUORUM_LOSS_TOLERANCE = Number(process.env.QUORUM_LOSS_TOLERANCE || 4);
 
 const RPC_TIMEOUT_MS = Number(process.env.RPC_TIMEOUT_MS || 600);
 const RPC_RETRIES = Number(process.env.RPC_RETRIES || 2);
@@ -156,6 +157,7 @@ let commitIndex = -1;
 
 let electionTimer = null;
 let heartbeatTimer = null;
+let consecutiveQuorumLosses = 0;
 
 const partitionState = {
   isolated: false,
@@ -220,6 +222,7 @@ function becomeFollower(term, nextLeaderId = null) {
 
   role = 'follower';
   leaderId = nextLeaderId || leaderId;
+  consecutiveQuorumLosses = 0;
   clearHeartbeatLoop();
   resetElectionTimer();
 
@@ -378,6 +381,7 @@ async function sendRequestVote(peer, payload) {
 async function becomeLeader() {
   role = 'leader';
   leaderId = NODE_ID;
+  consecutiveQuorumLosses = 0;
 
   if (electionTimer) {
     clearTimeout(electionTimer);
@@ -501,10 +505,28 @@ async function sendHeartbeats() {
     })
   );
 
-  if (role === 'leader' && acks < majority()) {
-    logEvent('QUORUM_LOST', 'lost quorum during heartbeat cycle', {
+  if (role !== 'leader') {
+    return;
+  }
+
+  if (acks >= majority()) {
+    consecutiveQuorumLosses = 0;
+    return;
+  }
+
+  consecutiveQuorumLosses += 1;
+  logEvent('QUORUM_WARNING', 'insufficient heartbeat acknowledgements', {
+    acks,
+    required: majority(),
+    missedCycles: consecutiveQuorumLosses,
+    tolerance: QUORUM_LOSS_TOLERANCE
+  });
+
+  if (consecutiveQuorumLosses >= QUORUM_LOSS_TOLERANCE) {
+    logEvent('QUORUM_LOST', 'lost quorum across consecutive heartbeat cycles', {
       acks,
-      required: majority()
+      required: majority(),
+      missedCycles: consecutiveQuorumLosses
     });
     becomeFollower(currentTerm, null);
   }
@@ -600,6 +622,7 @@ app.get('/config', (_req, res) => {
     peers: PEERS,
     clusterSize: CLUSTER_SIZE,
     heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
+    quorumLossTolerance: QUORUM_LOSS_TOLERANCE,
     electionTimeoutMinMs: ELECTION_TIMEOUT_MIN_MS,
     electionTimeoutMaxMs: ELECTION_TIMEOUT_MAX_MS
   });
@@ -976,7 +999,6 @@ app.post('/client-entry', async (req, res) => {
     required: majority()
   });
 
-  becomeFollower(currentTerm, null);
   return res.status(503).json({
     success: false,
     committed: false,
