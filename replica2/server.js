@@ -1,10 +1,62 @@
 const express = require('express');
 const axios = require('axios');
+const fs = require('fs');
+const path = require('path');
 
 axios.defaults.headers.common['ngrok-skip-browser-warning'] = 'true';
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
+
+function loadRootEnv() {
+  const envPath = path.resolve(__dirname, '../.env');
+  if (!fs.existsSync(envPath)) {
+    return;
+  }
+
+  const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) {
+      continue;
+    }
+
+    const eqIndex = line.indexOf('=');
+    if (eqIndex <= 0) {
+      continue;
+    }
+
+    const key = line.slice(0, eqIndex).trim();
+    if (!/^[A-Z0-9_]+$/.test(key) || Object.prototype.hasOwnProperty.call(process.env, key)) {
+      continue;
+    }
+
+    let value = line.slice(eqIndex + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+
+    process.env[key] = value;
+  }
+}
+
+function inferReplicaIdFromPath() {
+  const folder = String(path.basename(__dirname || '')).toLowerCase();
+  return /^replica\d+$/.test(folder) ? folder : null;
+}
+
+function defaultPortForNode(nodeId) {
+  const match = String(nodeId || '').toLowerCase().match(/^replica(\d+)$/);
+  if (!match) {
+    return 5001;
+  }
+  return 5000 + Number(match[1]);
+}
+
+loadRootEnv();
 
 function normalizeHttpUrl(value) {
   if (!value) {
@@ -60,9 +112,14 @@ function parsePeerEndpoints(raw) {
     });
 }
 
-const NODE_ID = process.env.REPLICA_ID || process.env.NODE_ID || 'replica1';
-const PORT = Number(process.env.PORT || 5001);
-const SELF_URL = normalizeHttpUrl(process.env.REPLICA_URL || process.env.SELF_URL || '');
+const inferredReplicaId = inferReplicaIdFromPath();
+const NODE_ID = process.env.REPLICA_ID || process.env.NODE_ID || inferredReplicaId || 'replica1';
+const NODE_ID_ENV_PREFIX = String(NODE_ID).toUpperCase();
+
+const PORT = Number(process.env.PORT || defaultPortForNode(NODE_ID));
+const SELF_URL = normalizeHttpUrl(
+  process.env.REPLICA_URL || process.env.SELF_URL || process.env[`${NODE_ID_ENV_PREFIX}_URL`] || ''
+);
 const GATEWAY_URL = normalizeHttpUrl(process.env.GATEWAY_URL || '');
 
 const HEARTBEAT_INTERVAL_MS = Number(process.env.HEARTBEAT_INTERVAL_MS || 150);
@@ -72,7 +129,12 @@ const ELECTION_TIMEOUT_MAX_MS = Number(process.env.ELECTION_TIMEOUT_MAX_MS || 80
 const RPC_TIMEOUT_MS = Number(process.env.RPC_TIMEOUT_MS || 600);
 const RPC_RETRIES = Number(process.env.RPC_RETRIES || 2);
 
-const parsedPeers = parsePeerEndpoints(process.env.PEER_URLS || process.env.PEERS || '');
+const parsedPeers = parsePeerEndpoints(
+  process.env.PEER_URLS ||
+    process.env.PEERS ||
+    process.env[`${NODE_ID_ENV_PREFIX}_PEER_URLS`] ||
+    ''
+);
 const PEERS = parsedPeers.filter((peer) => {
   if (peer.nodeId && peer.nodeId === NODE_ID) {
     return false;
